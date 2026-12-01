@@ -5,6 +5,15 @@ const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 
+// node --test 用测试子进程的 stdout 传输 V8 序列化的结果帧，父进程序列化帧解析一旦
+// 混入普通日志就会错位，报 "Unable to deserialize cloned data due to invalid or
+// unsupported version."。startPetServer 会用 console.log 打启动横幅，这里改投 stderr，
+// stdout 只留给协议帧，避免 Linux 上按管道分块时机偶发失败。
+const logToStderr = console.error.bind(console)
+console.log = logToStderr
+console.info = logToStderr
+console.debug = logToStderr
+
 // Import the store only after isolating its home path from the developer's archive.
 const originalHomedir = os.homedir
 const testHome = fs.mkdtempSync(path.join(os.tmpdir(), 'feishu-pet-server-'))

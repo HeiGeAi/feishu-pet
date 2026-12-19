@@ -492,14 +492,21 @@ async function fetchMessagesSince(chatId, startIso, limit = 50, runCommand = run
      '--start', startIso, '--page-size', String(limit), '--order', 'desc', '--no-reactions'],
     { timeout: 40_000, maxBuffer: 8 * 1024 * 1024 },
   )
-  return data.data?.messages || []
+  const page = data.data || {}
+  const messages = page.messages || []
+  const more = page.has_more ?? page.hasMore ?? (page.page_token ? true : undefined)
+  return { messages, more }
+}
+
+function messageTimeMs(value) {
+  const source = String(value || '')
+  return /^\d{10,13}$/.test(source)
+    ? Number(source) * (source.length === 10 ? 1000 : 1)
+    : Date.parse(source)
 }
 
 function formatMessageTime(value) {
-  const source = String(value || '')
-  const epoch = /^\d{10,13}$/.test(source)
-    ? Number(source) * (source.length === 10 ? 1000 : 1)
-    : Date.parse(source)
+  const epoch = messageTimeMs(value)
   if (Number.isFinite(epoch)) {
     const parts = new Intl.DateTimeFormat('zh-CN', {
       timeZone: 'Asia/Shanghai',
@@ -512,11 +519,18 @@ function formatMessageTime(value) {
     const values = Object.fromEntries(parts.map((part) => [part.type, part.value]))
     return `${values.month}-${values.day} ${values.hour}:${values.minute}`
   }
-  return source.slice(0, 16)
+  return String(value || '').slice(0, 16)
 }
 
-/** 拉过去 N 小时内的消息（组委会群 + 最近活跃会话），汇总成行 */
-async function collectLines(hours, {
+const PAGE_SIZE = 50
+const SUMMARY_LIMIT = 300
+
+// Keep the array interface for consumers that do not display a coverage note.
+async function collectLines(hours, options) {
+  return (await collectSummary(hours, options)).lines
+}
+
+async function collectSummary(hours, {
   runCommand = runLarkJson,
   configuredChatId = CHAT_ID,
   inboxChats = INBOX_CHATS,
@@ -529,35 +543,55 @@ async function collectLines(hours, {
     chatIds.push({ id: configuredChatId, name: '配置的重点群' })
   }
   const failures = []
+  let listFailed = false
+  let listLimited = false
   try {
     const data = await runCommand(
       ['im', '+chat-list', '--as', 'user', '--types', 'p2p,group',
        '--sort', 'active_time', '--page-size', String(inboxChats + 1)],
       { timeout: 40_000, maxBuffer: 4 * 1024 * 1024 },
     )
+    listLimited = Boolean(data.data?.has_more || data.data?.hasMore)
     for (const c of (data.data?.chats || [])) {
       if (!/^oc_[A-Za-z0-9]+$/.test(c.chat_id)) continue
-      if (c.chat_id === configuredChatId || chatIds.length >= inboxChats + Number(hasConfiguredChat)) continue
+      if (chatIds.some((chat) => chat.id === c.chat_id)) continue
+      if (chatIds.length >= inboxChats + Number(hasConfiguredChat)) {
+        listLimited = true
+        break
+      }
       const name = String(c.name || '未命名会话')
       chatIds.push({ id: c.chat_id, name: c.chat_mode === 'p2p' ? `私聊·${name}` : name })
     }
   } catch (err) {
     const normalized = normalizeCliError(err)
+    listFailed = true
     failures.push(normalized)
     if (!chatIds.length) throw normalized
     console.warn('[job] chat-list 失败，只读取已配置的重点群:', normalized.message)
   }
-  const lines = []
+  const entries = []
   let fetchedChats = 0
+  let morePages = 0
+  let fullPages = 0
   for (const c of chatIds) {
     try {
-      const msgs = await fetchMessagesSince(c.id, startIso, 50, runCommand)
-      fetchedChats++
-      for (const m of msgs.reverse()) {
-        if (m.deleted) continue
+      const { messages, more } = await fetchMessagesSince(c.id, startIso, PAGE_SIZE, runCommand)
+      const rows = messages.filter((m) => !m.deleted).map((m) => {
         const e = classifyMessage(m)
-        lines.push(`${formatMessageTime(m.create_time)} [${c.name}] ${e.name}: ${e.text}`)
-      }
+        const epoch = messageTimeMs(m.create_time)
+        const time = formatMessageTime(m.create_time)
+        return {
+          chat: c.id,
+          id: String(m.message_id || ''),
+          epoch: Number.isFinite(epoch) ? epoch : -Infinity,
+          time,
+          line: `${time} [${c.name}] ${e.name}: ${e.text}`,
+        }
+      })
+      entries.push(...rows)
+      fetchedChats++
+      if (more) morePages++
+      else if (more == null && messages.length >= PAGE_SIZE) fullPages++
     } catch (err) {
       const normalized = normalizeCliError(err)
       failures.push(normalized)
@@ -565,7 +599,31 @@ async function collectLines(hours, {
     }
   }
   if (!fetchedChats && failures.length) throw failures[0]
-  return lines.slice(-300)
+
+  // Reserve the priority page, spend the remaining budget on the newest messages,
+  // then restore chronology. Ties must not depend on chat-list traversal order.
+  entries.sort((a, b) => a.epoch - b.epoch || a.chat.localeCompare(b.chat)
+    || a.id.localeCompare(b.id) || a.line.localeCompare(b.line))
+  const priority = entries.filter((row) => row.chat === configuredChatId).slice(-PAGE_SIZE)
+  const selected = new Set(priority)
+  for (let i = entries.length - 1; i >= 0 && selected.size < SUMMARY_LIMIT; i--) selected.add(entries[i])
+  const kept = entries.filter((row) => selected.has(row))
+  const represented = new Set(kept.map((row) => row.chat)).size
+  const notes = [
+    `读取 ${fetchedChats}/${chatIds.length} 个会话，纳入 ${represented} 个会话的 ${kept.length}/${entries.length} 条消息`,
+  ]
+  if (entries.length > kept.length) {
+    notes.push(`达到 ${SUMMARY_LIMIT} 条上限，跳过 ${entries.length - kept.length} 条`)
+    if (priority.length) notes.push(`保留重点群 ${priority.length} 条`)
+    const dated = kept.filter((row) => Number.isFinite(row.epoch))
+    if (dated.length) notes.push(`入选时间 ${dated[0].time} 至 ${dated.at(-1).time}（北京时间）`)
+  }
+  if (morePages) notes.push(`${morePages} 个会话只取最新 ${PAGE_SIZE} 条以内，还有更早消息`)
+  if (fullPages) notes.push(`${fullPages} 个会话已取满 ${PAGE_SIZE} 条，可能还有更早消息`)
+  if (fetchedChats < chatIds.length) notes.push(`${chatIds.length - fetchedChats} 个会话读取失败`)
+  if (listFailed) notes.push('会话列表读取失败，仅覆盖重点群')
+  if (listLimited) notes.push('未读取活跃会话上限之外的会话')
+  return { lines: kept.map((row) => row.line), coverage: notes.join('。') + '。' }
 }
 
 async function sendFeishuUser(md) {
@@ -587,10 +645,10 @@ async function runSummaryJob(hours, mode, label) {
   const modeName = mode === 'todo' ? '整理今日待办' : `总结过去 ${hours} 小时`
   await post('/api/event', { state: 'working', label: `${modeName} · 正在捞消息…`, source: 'watcher' })
   await resolveMyOpenId()
-  const lines = await collectLines(hours)
+  const { lines, coverage } = await collectSummary(hours)
   let full
   if (!lines.length) {
-    full = `过去 ${hours} 小时飞书静悄悄的，没有新消息，好好享受清净 😺`
+    full = `过去 ${hours} 小时读取到的会话中没有可总结的新消息。`
   } else {
     const prompt =
       mode === 'todo'
@@ -609,6 +667,7 @@ async function runSummaryJob(hours, mode, label) {
       })
     }
   }
+  full = `${full}\n\n${coverage}`
   const md = `**🐾 小绝 · ${label || modeName}**\n\n${full}`
   const where = await sendFeishuUser(md)
   const note = { 私聊: '已私聊发你', dryrun: '联调模式，未发飞书' }[where] || '飞书发送失败，只看板展示'
@@ -795,6 +854,7 @@ export {
   MESSAGE_READ_SCOPES,
   WatcherError,
   collectLines,
+  collectSummary,
   errorFromEnvelope,
   formatJobFailure,
   handleCommand,

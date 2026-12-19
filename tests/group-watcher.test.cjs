@@ -133,3 +133,80 @@ test('one-shot command executes once and publishes actionable failures', async (
   assert.equal(failed.code, 'PERMISSION_REQUIRED')
   assert.deepEqual(posts.map((item) => item.path), ['/api/report', '/api/event'])
 })
+
+function summaryFixture(order, priorityOffset = 0) {
+  const now = Date.parse('2026-11-26T12:00:00+08:00')
+  return {
+    configuredChatId: 'oc_priority',
+    inboxChats: 6,
+    runCommand: async (args) => {
+      if (args[1] === '+chat-list') {
+        return { data: { chats: order.map((n) => ({ chat_id: 'oc_' + n, name: '群' + n })) } }
+      }
+      const id = args[args.indexOf('--chat-id') + 1]
+      const offset = id === 'oc_priority' ? priorityOffset : 60
+      const messages = Array.from({ length: 50 }, (_, i) => ({
+        message_id: id + '-' + i,
+        content: id + '-' + i,
+        create_time: now - (offset + i) * 1000,
+      }))
+      return { data: { messages, has_more: id === 'oc_2' } }
+    },
+  }
+}
+
+test('350 messages retain priority, then the newest across chats regardless of traversal order', async () => {
+  const lines = await watcher.collectLines(6, summaryFixture([0, 1, 2, 3, 4, 5]))
+  assert.equal(lines.length, 300)
+  assert.equal(lines.filter((s) => s.includes('oc_priority-')).length, 50)
+  assert.match(lines.at(-1), /oc_priority-0$/)
+  for (const n of [0, 1, 2, 3, 4, 5]) {
+    assert.ok(lines.some((s) => s.endsWith('oc_' + n + '-0')))
+    assert.ok(!lines.some((s) => s.endsWith('oc_' + n + '-49')))
+  }
+  const shuffled = await watcher.collectLines(6, summaryFixture([5, 2, 3, 0, 4, 1]))
+  assert.deepEqual(shuffled, lines)
+})
+
+test('an older priority page is reserved, and the summary discloses global and per-chat limits', async () => {
+  const { lines, coverage } = await watcher.collectSummary(6, summaryFixture([0, 1, 2, 3, 4, 5], 180))
+  assert.equal(lines.length, 300)
+  assert.equal(lines.filter((s) => s.includes('oc_priority-')).length, 50)
+  assert.match(lines[0], /oc_priority-49$/)
+  assert.match(coverage, /7\/7 个会话/)
+  assert.match(coverage, /300\/350 条/)
+  assert.match(coverage, /跳过 50 条/)
+  assert.match(coverage, /1 个会话.*还有更早消息/)
+  assert.match(coverage, /11-26 11:56.*11-26 11:59/)
+})
+
+test('sort by precise epoch, ignore deleted messages and do not reread duplicate chat ids', async () => {
+  const { lines, coverage } = await watcher.collectSummary(3, {
+    configuredChatId: '',
+    runCommand: async (args) => {
+      if (args[1] === '+chat-list') return { data: { chats: [{ chat_id: 'oc_a' }, { chat_id: 'oc_a' }, { chat_id: 'oc_b' }] } }
+      if (args.includes('oc_b')) throw new Error('mock unavailable')
+      return { data: { messages: Object.freeze([
+        { content: 'last', create_time: '2026-01-01T00:00:01Z' },
+        { content: 'first', create_time: '1767225600' },
+        { content: 'second', create_time: 1767225600123 },
+        { deleted: true, content: 'gone', create_time: 1767225602000 },
+      ]) } }
+    },
+  })
+  assert.deepEqual(lines.map((line) => line.split(': ').at(-1)), ['first', 'second', 'last'])
+  assert.match(coverage, /1\/2 个会话/)
+  assert.match(coverage, /1 个会话读取失败/)
+})
+
+test('a full page with no pagination flag is marked as possibly incomplete', async () => {
+  const args = summaryFixture([])
+  const read = args.runCommand
+  args.runCommand = async (argv) => {
+    const result = await read(argv)
+    delete result.data.has_more
+    return result
+  }
+  const { coverage } = await watcher.collectSummary(6, args)
+  assert.match(coverage, /50 条.*可能/)
+})

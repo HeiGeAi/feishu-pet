@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Keep the configured chat in capped summaries and to-do lists. Use the newest messages across the other chats, sort by timestamp and disclose message limits, pagination and incomplete reads on both delivery surfaces.
+
 ## 0.3.1 - 2026-09-13
 
 ### Fixed

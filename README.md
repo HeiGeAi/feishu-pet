@@ -13,7 +13,7 @@
 ![Platform](https://img.shields.io/badge/platform-macOS-111827.svg?logo=apple&logoColor=white)
 ![Stack](https://img.shields.io/badge/stack-Electron%20%2B%20React%20%2B%20lark--cli-2B5CFF.svg)
 ![LLM](https://img.shields.io/badge/LLM-API%20%7C%20Codex%20%7C%20Claude%20Code-8B5CF6.svg)
-![License](https://img.shields.io/badge/license-MIT-059669.svg)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 
 </div>
 
@@ -236,4 +236,6 @@ index.html  网页调试看板
 
 ## License
 
-MIT © 黑哥 (heigeai)
+HeiGeAi 自有部分采用 [MIT + NO CLAUDE (MITNC-1.0)](LICENSE)。Anthropic 及第 2 条列明的其他主体不获授权。此前发布的 MIT 版本和外部贡献仍适用[原 MIT 许可与版权声明](NOTICE.md)。其中 DennisYang0611 提交的飞书工作台和桌面助手等改动继续适用 MIT。
+
+© 黑哥 (heigeai)

@@ -254,16 +254,56 @@ async function pushGroupEvent(state, label, chatId) {
 
 // ── 事件分类 ─────────────────────────────────────
 /** 消息清洗：链接换成 🔗、压缩空白、超长截断 */
-function cleanText(t) {
-  let s = (t || '')
-    .replace(/https?:\/\/\S+/g, '🔗')
+const SUMMARY_CHARS = 24_000
+
+function keepEnds(chars, limit) {
+  const head = Math.floor((limit - 1) / 2)
+  return chars.slice(0, head).join('') + '…' + chars.slice(head + 1 - limit).join('')
+}
+
+function limitSummary(lines) {
+  // Leave space for the instructions in the single CLI argument. Share the
+  // budget across long lines without charging short messages for unused space.
+  let budget = SUMMARY_CHARS
+  let shortened = 0
+  const bySize = lines.map((line, i) => ({ i, chars: Array.from(line) }))
+    .sort((a, b) => a.chars.length - b.chars.length)
+  for (const [index, { i, chars }] of bySize.entries()) {
+    const limit = Math.floor(budget / (lines.length - index))
+    if (chars.length > limit) {
+      lines[i] = keepEnds(chars, limit)
+      shortened++
+    }
+    budget -= Math.min(limit, chars.length)
+  }
+  return { lines, shortened }
+}
+
+function groupMessage(m) {
+  const item = classify(m, false)
+  const chars = Array.from(item.text)
+  return {
+    ...item,
+    text: chars.length > SUMMARY_CHARS ? keepEnds(chars, SUMMARY_CHARS) : item.text,
+    preview: previewText(chars),
+  }
+}
+
+function previewText(chars) {
+  return chars.length > 34 ? chars.slice(0, 34).join('') + '…' : chars.join('')
+}
+
+function cleanText(t, preview) {
+  const s = (t || '')
+    .replace(/https?:\/\/[^\s，。；！？、）》】]+/g, '🔗')
     .replace(/\[Image:.*?\]/g, '[图片]')
     .replace(/\s+/g, ' ')
     .trim()
-  return s.length > 34 ? s.slice(0, 34) + '…' : s
+  if (!preview || s.length <= 34) return s
+  return previewText(Array.from(s))
 }
 
-function classify(m) {
+function classify(m, preview = true) {
   let text = (m.content || '').trim()
   const name = m.sender?.name || '群友'
   const type = m.msg_type || 'text'
@@ -278,7 +318,7 @@ function classify(m) {
   else if (type !== 'text') text = text || `[${type}]`
   if ((ev === 'chat' || ev === 'mention_all') && CELEBRATE_WORDS.some((k) => text.includes(k)))
     ev = 'celebrate'
-  return { ev, name, text: cleanText(text), time: formatMessageTime(m.create_time) }
+  return { ev, name, text: cleanText(text, preview), time: formatMessageTime(m.create_time) }
 }
 
 const STATE_MAP = {
@@ -351,7 +391,9 @@ async function summarize(trigger = '手动') {
     } else {
       const lines = msgs.map((m) => `${m.time} ${m.name}: ${m.text}`)
       try {
-        full = await llmSummarize(lines.slice(-150))
+        const limited = limitSummary(lines.slice(-150))
+        full = await llmSummarize(limited.lines)
+        if (limited.shortened) full += '\n部分长消息在总结时省略了中段。'
       } catch {
         full = fallbackSummary(msgs)
       }
@@ -389,7 +431,7 @@ async function pollOnce(first) {
   const msgs = await fetchMessages() // 最新在前
   const fresh = msgs.filter((m) => !seen.has(m.message_id) && !m.deleted)
   for (const m of msgs) markSeen(m.message_id)
-  const events = fresh.reverse().map(classify) // 旧→新
+  const events = fresh.reverse().map(groupMessage) // 旧→新
   for (const e of events) buffer.push({ name: e.name, text: e.text, time: e.time })
   if (buffer.length > 300) {
     const overflow = buffer.length - 300
@@ -406,7 +448,7 @@ async function pollOnce(first) {
     await pushGroupEvent('working', `群聊刷屏 · 一波 ${events.length} 条新消息`, CHAT_ID)
   }
   for (const e of events) {
-    const [state, label] = STATE_MAP[e.ev](e)
+    const [state, label] = STATE_MAP[e.ev]({ ...e, text: e.preview })
     await pushGroupEvent(state, label, CHAT_ID)
     console.log(`[event] ${e.ev} · ${label}`)
   }
@@ -534,9 +576,10 @@ async function collectSummary(hours, {
   runCommand = runLarkJson,
   configuredChatId = CHAT_ID,
   inboxChats = INBOX_CHATS,
-  classifyMessage = classify,
+  classifyMessage = (m) => classify(m, false),
+  startMs,
 } = {}) {
-  const startIso = new Date(Date.now() - hours * 3600_000).toISOString()
+  const startIso = new Date(startMs ?? Date.now() - hours * 3600_000).toISOString()
   const chatIds = []
   const hasConfiguredChat = /^oc_[A-Za-z0-9]+$/.test(configuredChatId)
   if (hasConfiguredChat) {
@@ -576,13 +619,16 @@ async function collectSummary(hours, {
   for (const c of chatIds) {
     try {
       const { messages, more } = await fetchMessagesSince(c.id, startIso, PAGE_SIZE, runCommand)
-      const rows = messages.filter((m) => !m.deleted).map((m) => {
+      // The API returns newest first. Opaque IDs do not encode chronology.
+      const rows = messages.filter((m) => !m.deleted && (
+        startMs == null || messageTimeMs(m.create_time) >= startMs
+      )).map((m, position) => {
         const e = classifyMessage(m)
         const epoch = messageTimeMs(m.create_time)
         const time = formatMessageTime(m.create_time)
         return {
           chat: c.id,
-          id: String(m.message_id || ''),
+          position,
           epoch: Number.isFinite(epoch) ? epoch : -Infinity,
           time,
           line: `${time} [${c.name}] ${e.name}: ${e.text}`,
@@ -603,7 +649,7 @@ async function collectSummary(hours, {
   // Reserve the priority page, spend the remaining budget on the newest messages,
   // then restore chronology. Ties must not depend on chat-list traversal order.
   entries.sort((a, b) => a.epoch - b.epoch || a.chat.localeCompare(b.chat)
-    || a.id.localeCompare(b.id) || a.line.localeCompare(b.line))
+    || b.position - a.position)
   const priority = entries.filter((row) => row.chat === configuredChatId).slice(-PAGE_SIZE)
   const selected = new Set(priority)
   for (let i = entries.length - 1; i >= 0 && selected.size < SUMMARY_LIMIT; i--) selected.add(entries[i])
@@ -623,7 +669,9 @@ async function collectSummary(hours, {
   if (fetchedChats < chatIds.length) notes.push(`${chatIds.length - fetchedChats} 个会话读取失败`)
   if (listFailed) notes.push('会话列表读取失败，仅覆盖重点群')
   if (listLimited) notes.push('未读取活跃会话上限之外的会话')
-  return { lines: kept.map((row) => row.line), coverage: notes.join('。') + '。' }
+  const { lines, shortened } = limitSummary(kept.map((row) => row.line))
+  if (shortened) notes.push(`${shortened} 条长消息已省略中段，保留首尾`)
+  return { lines, coverage: notes.join('。') + '。' }
 }
 
 async function sendFeishuUser(md) {
@@ -641,14 +689,15 @@ async function sendFeishuUser(md) {
   return null
 }
 
-async function runSummaryJob(hours, mode, label) {
+async function runSummaryJob(hours, mode, label, { startMs } = {}) {
+  const since = mode === 'todo' ? startMs ?? shanghaiTodayStartMs() : undefined
   const modeName = mode === 'todo' ? '整理今日待办' : `总结过去 ${hours} 小时`
   await post('/api/event', { state: 'working', label: `${modeName} · 正在捞消息…`, source: 'watcher' })
   await resolveMyOpenId()
-  const { lines, coverage } = await collectSummary(hours)
+  const { lines, coverage } = await collectSummary(hours, { startMs: since })
   let full
   if (!lines.length) {
-    full = `过去 ${hours} 小时读取到的会话中没有可总结的新消息。`
+    full = mode === 'todo' ? '今天读取到的会话中没有可总结的新消息。' : `过去 ${hours} 小时读取到的会话中没有可总结的新消息。`
   } else {
     const prompt =
       mode === 'todo'
@@ -717,8 +766,9 @@ async function handleCommand(cmd, { runJob = runSummaryJob, postResult = post } 
   cmdBusy = true
   try {
     if (cmd.command === 'todo') {
-      const hours = Math.round(Math.max(1, (Date.now() - shanghaiTodayStartMs()) / 3600_000) * 10) / 10
-      await runJob(hours, 'todo', cmd.label)
+      const now = Date.now()
+      const startMs = shanghaiTodayStartMs(now)
+      await runJob((now - startMs) / 3600_000, 'todo', cmd.label, { startMs })
     } else if (cmd.command?.startsWith('summary:')) {
       const h = [6, 12, 24].includes(Number(cmd.command.split(':')[1]))
         ? Number(cmd.command.split(':')[1])
@@ -857,6 +907,7 @@ export {
   collectSummary,
   errorFromEnvelope,
   formatJobFailure,
+  groupMessage,
   handleCommand,
   normalizeCliError,
   parseJson,

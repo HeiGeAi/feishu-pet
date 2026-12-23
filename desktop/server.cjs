@@ -849,6 +849,7 @@ function startPetServer({ port = 7100, host = '127.0.0.1', distDir, onEvent, onE
             baseUrl: String(parsed.baseUrl ?? '').trim(),
             model: String(parsed.model ?? '').trim(),
             apiKey: String(parsed.apiKey ?? '').trim(),
+            clearApiKey: parsed.clearApiKey === true,
           })
           json(res, {
             ok: true,

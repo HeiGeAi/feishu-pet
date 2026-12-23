@@ -210,3 +210,78 @@ test('a full page with no pagination flag is marked as possibly incomplete', asy
   const { coverage } = await watcher.collectSummary(6, args)
   assert.match(coverage, /50 条.*可能/)
 })
+
+test('today starts exactly at midnight in Shanghai even while the job is starting', async (t) => {
+  const midnight = Date.parse('2026-02-01T00:00:00+08:00')
+  const clock = t.mock.method(Date, 'now')
+  for (const elapsed of [0, 15 * 60_000, 16 * 3600_000 + 77_123]) {
+    clock.mock.mockImplementation(() => midnight + elapsed)
+    let called
+    const result = await watcher.handleCommand({ command: 'todo' }, {
+      runJob: async (...args) => { called = args },
+    })
+    assert.equal(result.ok, true)
+    assert.equal(called[0], elapsed / 3600_000)
+    assert.equal(called[1], 'todo')
+    assert.equal(called[3].startMs, midnight)
+    clock.mock.mockImplementation(() => midnight + elapsed + 25_000)
+    let start
+    const { lines } = await watcher.collectSummary(called[0], {
+      ...called[3],
+      configuredChatId: 'oc_one',
+      runCommand: async (args) => {
+        if (args[1] === '+chat-list') return { data: { chats: [] } }
+        start = args[args.indexOf('--start') + 1]
+        return { data: { messages: [
+          { content: 'today', create_time: midnight },
+          { content: 'yesterday', create_time: midnight - 1 },
+        ] } }
+      },
+    })
+    assert.equal(start, '2026-01-31T16:00:00.000Z')
+    assert.equal(lines.length, 1)
+    assert.match(lines[0], /today$/)
+  }
+})
+
+function singlePage(messages) {
+  return {
+    configuredChatId: 'oc_example',
+    runCommand: async (args) => args[1] === '+chat-list'
+      ? { data: { chats: [] } }
+      : { data: { messages } },
+  }
+}
+
+test('tie order follows the descending page even for reversed or missing message IDs', async () => {
+  for (const ids of [['a', 'z'], ['z', 'a'], ['', '']]) {
+    const { lines } = await watcher.collectSummary(1, singlePage([
+      { create_time: 1731000000000, message_id: ids[0], content: 'cancelled' },
+      { create_time: 1731000000000, message_id: ids[1], content: 'planned' },
+    ]))
+    assert.match(lines[0], /planned$/)
+    assert.match(lines[1], /cancelled$/)
+  }
+})
+
+test('summary keeps later corrections and limits very long messages without splitting emoji', async () => {
+  const notice = '准备开会。'.repeat(18) + 'https://example.com/agenda，补充通知：会议取消'
+  const { lines } = await watcher.collectSummary(6, singlePage([{ content: notice }]))
+  assert.match(lines[0], /会议取消$/)
+  assert.doesNotMatch(lines[0], /https:/)
+  const long = Array.from({ length: 50 }, () => ({ content: '计划' + '😊'.repeat(5000) + '会议取消' }))
+  const { lines: many, coverage } = await watcher.collectSummary(6, singlePage(long))
+  assert.ok(Buffer.byteLength(many.join('\n')) < 110_000)
+  assert.ok(many.every((line) => line.endsWith('会议取消') && line.includes('计划') && line.isWellFormed()))
+  assert.match(coverage, /截短|省略/)
+})
+
+test('automatic reports keep the final correction while the bubble stays short', () => {
+  const item = watcher.groupMessage({ content: '😊'.repeat(64) + '活动取消' })
+  assert.ok(Array.from(item.preview).length <= 35)
+  assert.match(item.preview, /…$/)
+  assert.match(item.text, /活动取消$/)
+  const huge = watcher.groupMessage({ content: '早期说明' + '段'.repeat(100000) + '活动取消' })
+  assert.match(huge.text, /^早期说明.+活动取消$/)
+  assert.ok(huge.text.length <= 24000)
+})

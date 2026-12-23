@@ -25,6 +25,7 @@ export function LlmSettings() {
   const [baseUrl, setBaseUrl] = useState('')
   const [model, setModel] = useState('')
   const [apiKey, setApiKey] = useState('')
+  const [clearApiKey, setClearApiKey] = useState(false)
   const [keyMasked, setKeyMasked] = useState('')
   const [status, setStatus] = useState('')
   const [busy, setBusy] = useState(false)
@@ -53,13 +54,14 @@ export function LlmSettings() {
           'Content-Type': 'application/json',
           'X-Feishu-Pet-Request': '1',
         },
-        body: JSON.stringify({ provider, baseUrl, model, apiKey }),
+        body: JSON.stringify({ provider, baseUrl, model, apiKey, clearApiKey }),
       })
       const d = await res.json()
       if (!d.ok) throw new Error(d.error)
       setKeyMasked(d.config.apiKeyMasked)
       setApiKey('')
-      setStatus('已保存 ✓ 监工下次总结就用新配置，不用重启')
+      setClearApiKey(false)
+      setStatus(clearApiKey ? '已清除保存的 API Key' : '已保存 ✓ 监工下次总结就用新配置，不用重启')
     } catch (e) {
       setStatus(`保存失败：${(e as Error).message}`)
     } finally {
@@ -139,9 +141,10 @@ export function LlmSettings() {
           <input
             className={inputCls}
             type="password"
+            disabled={busy || clearApiKey}
             value={apiKey}
             onChange={(e) => setApiKey(e.target.value)}
-            placeholder={keyMasked ? `已存 key（${keyMasked}），留空保持不变` : 'API Key'}
+            placeholder={clearApiKey ? '保存后将清除密钥' : keyMasked ? `已存 key（${keyMasked}），留空保持不变` : 'API Key'}
           />
         </div>
       ) : (
@@ -150,6 +153,21 @@ export function LlmSettings() {
           命令的非交互模式跑总结，走的是你自己登录的账号额度。
           先在终端确认 <code>{provider === 'codex' ? 'codex --version' : 'claude --version'}</code> 可用。
         </p>
+      )}
+
+      {keyMasked && (
+        <label className="mt-2 flex items-center gap-2 text-xs font-bold">
+          <input
+            type="checkbox"
+            checked={clearApiKey}
+            disabled={busy || Boolean(apiKey.trim())}
+            onChange={(e) => {
+              setClearApiKey(e.target.checked)
+              setStatus('')
+            }}
+          />
+          保存时清除已存的 API Key
+        </label>
       )}
 
       <div className="mt-3 flex gap-2">

@@ -242,3 +242,21 @@ test('static server works with trailing-slash distDir and blocks symlink escape'
     fs.rmSync(scratch, { recursive: true, force: true })
   }
 })
+
+test('only an explicit clear removes a saved key, including when switching to a CLI', async () => {
+  const save = (values) => post('/api/llm-config', JSON.stringify({
+    provider: 'api', baseUrl: 'https://api.example.com/v1', model: 'demo', ...values,
+  }), { 'x-feishu-pet-request': '1' })
+  const initial = await save({ apiKey: 'temporary-fixture' })
+  assert.equal(initial.json.config.hasKey, true)
+  assert.equal((await save({ apiKey: '', clearApiKey: 'false' })).json.config.hasKey, true)
+  const changed = await save({ baseUrl: 'https://other.example.org/v1' })
+  assert.equal(changed.status, 400)
+  const cleared = await save({ provider: 'codex', clearApiKey: true })
+  assert.equal(cleared.status, 200)
+  assert.equal(cleared.json.config.hasKey, false)
+  assert.equal(cleared.json.config.apiKeyMasked, '')
+  const stored = JSON.parse(fs.readFileSync(path.join(testHome, '.xiaojue-pet', 'llm.json'), 'utf8'))
+  assert.equal(stored.apiKey, '')
+  assert.equal(Object.hasOwn(stored, 'clearApiKey'), false)
+})

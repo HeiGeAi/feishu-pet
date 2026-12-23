@@ -92,12 +92,20 @@ function validateBaseUrl(value) {
 }
 
 /** 保存配置；apiKey 传空 = 保留旧 key（前端脱敏回显场景） */
-function saveLlmConfig(patch) {
+function saveLlmConfig({ clearApiKey, ...patch }) {
   const prev = loadLlmConfig()
   const next = { ...prev, ...patch }
-  if (!patch.apiKey) next.apiKey = prev.apiKey
+  if (clearApiKey === true) next.apiKey = ''
+  else if (!patch.apiKey) next.apiKey = prev.apiKey
   next.provider = ['api', 'codex', 'claude'].includes(next.provider) ? next.provider : 'api'
   next.baseUrl = validateBaseUrl(next.baseUrl)
+  if (next.apiKey && !patch.apiKey && (!next.baseUrl || !prev.baseUrl ||
+      new URL(next.baseUrl).origin !== new URL(prev.baseUrl).origin)) {
+    const err = new Error('切换服务地址时，请重新输入 API Key 或勾选清除已存密钥')
+    err.code = 'KEY_ORIGIN_CHANGED'
+    err.status = 400
+    throw err
+  }
   fs.mkdirSync(path.dirname(CONFIG_PATH), { recursive: true })
   const tmp = `${CONFIG_PATH}.${process.pid}.${crypto.randomUUID()}.tmp`
   try {
@@ -387,8 +395,7 @@ function saveApprovalCache(cache) {
 async function evaluateApprovalCached(instanceCode, approval, { force = false } = {}) {
   const code = String(instanceCode || '').trim()
   const hash = approvalEvaluationHash(approval)
-  const cache = loadApprovalCache()
-  const hit = cache.entries[code]
+  const hit = loadApprovalCache().entries[code]
   if (
     !force &&
     hit?.evaluation &&
@@ -397,27 +404,25 @@ async function evaluateApprovalCached(instanceCode, approval, { force = false } 
   ) {
     return { evaluation: hit.evaluation, cached: true, cachedAt: hit.createdAt }
   }
-  const inflightKey = `${code}:${hash}`
-  if (!force && approvalEvaluationInflight.has(inflightKey)) {
-    return approvalEvaluationInflight.get(inflightKey)
-  }
+  const pending = approvalEvaluationInflight.get(code)
+  if (!force && pending?.hash === hash) return pending.request
   const request = (async () => {
     const evaluation = await evaluateApproval(approval)
     const createdAt = Date.now()
-    cache.entries[code] = {
-      hash,
-      hashVersion: APPROVAL_CACHE_HASH_VERSION,
-      createdAt,
-      evaluation,
+    // Merge with other completed approvals after the asynchronous call.
+    // Only the latest request for this instance may update its cache entry.
+    if (approvalEvaluationInflight.get(code)?.request === request) {
+      const cache = loadApprovalCache()
+      cache.entries[code] = { hash, hashVersion: APPROVAL_CACHE_HASH_VERSION, createdAt, evaluation }
+      saveApprovalCache(cache)
     }
-    saveApprovalCache(cache)
     return { evaluation, cached: false, cachedAt: createdAt }
   })()
-  if (!force) approvalEvaluationInflight.set(inflightKey, request)
+  approvalEvaluationInflight.set(code, { hash, request })
   try {
     return await request
   } finally {
-    if (!force) approvalEvaluationInflight.delete(inflightKey)
+    if (approvalEvaluationInflight.get(code)?.request === request) approvalEvaluationInflight.delete(code)
   }
 }
 
